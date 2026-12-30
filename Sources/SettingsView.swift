@@ -1146,6 +1146,7 @@ struct BreakTab: View {
                             .foregroundStyle(.blue)
                     }
                     .buttonStyle(.borderless)
+                    .disabled(!state.canPreviewBreak)
                 }
                 // menuWindow mode: the reminder is the status-bar dropdown —
                 // it lives where the icon is, a screen choice can't apply.

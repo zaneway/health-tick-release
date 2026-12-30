@@ -229,7 +229,7 @@ struct StatsWindowView: View {
 
     private var heatmapSection: some View {
         let checkInData = db.last30DaysCounts()
-        let workData = db.last30DaysWorkMinutes()
+        let workData = state.last30DaysWorkMinutes()
         let goal = state.config.dailyGoal
         let isWorkMode = heatmapMode == .workTime
 

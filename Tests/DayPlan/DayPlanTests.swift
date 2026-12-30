@@ -276,6 +276,33 @@ final class DayPlanTests: XCTestCase {
         }
     }
 
+    func testOpeningPositionCentersNowIncludingLunchAndClampsToWorkHours() throws {
+        var config = AppConfig()
+        config.workHoursEnabled = true
+        config.quietHours = [.init(start: "12:00", end: "13:00")]
+        let axis = PlanAxis(hours: config.planHours, availableWidth: 580)
+        for minute in [750, 915] {
+            let offset = axis.openingAnchor(at: minute, viewport: 580) * (axis.width - 580)
+            XCTAssertEqual(try XCTUnwrap(axis.markerX(at: minute)) - offset, 290, accuracy: 0.01)
+        }
+        XCTAssertNil(axis.markerX(at: 539))
+        XCTAssertEqual(axis.markerX(at: 540), 0)
+        XCTAssertNil(axis.markerX(at: 1080))
+        for minute in [480, 541] { XCTAssertEqual(axis.openingAnchor(at: minute, viewport: 580), 0) }
+        for minute in [1079, 1140] { XCTAssertEqual(axis.openingAnchor(at: minute, viewport: 580), 1) }
+        let short = PlanAxis(hours: [540..<600], availableWidth: 580)
+        XCTAssertEqual(short.openingAnchor(at: 590, viewport: 580), 0)
+    }
+
+    func testOpeningOvernightPositionFollowsShiftOrder() {
+        let axis = PlanAxis(hours: [1320..<1440, 0..<360], availableWidth: 580)
+        XCTAssertEqual(axis.markerX(at: 0), 300)
+        XCTAssertEqual(axis.openingAnchor(at: 120, viewport: 580), 0.5)
+        XCTAssertNil(axis.markerX(at: 360))
+        XCTAssertEqual(axis.openingAnchor(at: 420, viewport: 580), 1)
+        XCTAssertEqual(axis.openingAnchor(at: 1260, viewport: 580), 0)
+    }
+
     func testRoundCanCrossFormerAfternoonBoundary() throws {
         var config = AppConfig()
         config.workDays = Set(1...7)

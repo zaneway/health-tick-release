@@ -5,6 +5,11 @@ private func clock(_ seconds: Int) -> String {
     return seconds % 60 == 0 ? time : time + String(format: ":%02d", seconds % 60)
 }
 
+private func localMinute(_ date: Date) -> Int {
+    let time = Calendar.current.dateComponents([.hour, .minute], from: date)
+    return (time.hour ?? 0) * 60 + (time.minute ?? 0)
+}
+
 // Blocks use local seconds. The ruler runs continuously from the start of the shift.
 struct PlanAxis {
     let start: Int
@@ -25,6 +30,22 @@ struct PlanAxis {
 
     func second(at x: CGFloat) -> Int {
         (start * 60 + Int(x / scale * 60)) % 86400
+    }
+
+    func markerX(at minute: Int) -> CGFloat? {
+        let offset = (minute - start + 1440) % 1440
+        return offset < minutes ? CGFloat(offset) * scale : nil
+    }
+
+    func openingAnchor(at minute: Int, viewport: CGFloat) -> CGFloat {
+        guard width > viewport else { return 0 }
+        if let position = markerX(at: minute) {
+            return min(1, max(0, (position - viewport / 2) / (width - viewport)))
+        }
+        // Outside an overnight shift, show the closer end of the ruler.
+        let end = start + minutes
+        if end > 1440 { return minute - (end - 1440) < start - minute ? 1 : 0 }
+        return minute < start ? 0 : 1
     }
 }
 
@@ -64,9 +85,10 @@ private struct DayPlanEditor: View {
     @State private var draft: Period?
     @State private var undo: [Snapshot] = []
     @State private var redo: [Snapshot] = []
-    @State private var index = 0
+    @State private var index = -1 // No editable selection during quiet or off-work hours.
     @State private var gap: Range<Int>?
     @State private var dragPart: Period.DragPart?
+    @State private var openedMinute = localMinute(.now)
 
     private var period: Period { draft ?? saved }
     private var saved: Period { plan.periods[span.lowerBound / 60] ?? Period() }
@@ -100,6 +122,13 @@ private struct DayPlanEditor: View {
         .monospacedDigit()
         .padding(14)
         .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
+        .onAppear {
+            let second = openedMinute * 60
+            guard let i = spans.firstIndex(where: { $0.contains(second) }) else { return }
+            span = spans[i]
+            index = layouts[i].firstIndex { ($0.start..<$0.end).contains(second) } ?? 0
+            gap = Period.gap(at: second, in: layouts[i], span: spans[i])
+        }
     }
 
     private func history(at second: Int) -> some View {
@@ -176,11 +205,10 @@ private struct DayPlanEditor: View {
                         gap = Period.gap(at: selected.start, in: copy.blocks ?? [], span: span)
                     }
                     .controlSize(.small)
-                } else {
-                    Text("\(clock(span.lowerBound))–\(clock(span.upperBound))")
                 }
                 Spacer()
             }
+            .frame(minHeight: 22)
             ForEach([true, false], id: \.self) { work in
                 let match = items.firstIndex { $0.round == selected?.round && $0.work == work }
                 durationRow(work: work, items: items, match: match)
@@ -251,10 +279,24 @@ private struct DayPlanEditor: View {
                         draw(&context, items: items, axis: axis, selected: selected)
                     }
                     .frame(width: axis.width, height: 110)
+                    .overlay(alignment: .topLeading) {
+                        TimelineView(.everyMinute) { tick in
+                            if let x = axis.markerX(at: localMinute(tick.date)) {
+                                VStack(spacing: 0) {
+                                    Circle().frame(width: 8, height: 8)
+                                    Rectangle().frame(width: 2, height: 76)
+                                }
+                                .foregroundStyle(.red)
+                                .position(x: x, y: 64)
+                            }
+                        }
+                        .allowsHitTesting(false)
+                    }
                     .contentShape(Rectangle())
                     .gesture(drag(axis))
                 }
                 .scrollIndicators(.visible, axes: .horizontal)
+                .defaultScrollAnchor(UnitPoint(x: axis.openingAnchor(at: openedMinute, viewport: proxy.size.width), y: 0))
             }
             .frame(height: 122)
             // Keep the precise selection visible even at the viewport edges.

@@ -478,18 +478,18 @@ final class Database {
 
     // MARK: - Sessions
 
-    func startSession(workMinutes: Int, breakSeconds: Int, dailyGoal: Int) -> Int64 {
-        let now = ISO8601DateFormatter().string(from: Date())
-        let today = Self.todayString()
+    func startSession(workMinutes: Int, breakSeconds: Int, dailyGoal: Int, at date: Date = Date()) -> Int64 {
+        let now = ISO8601DateFormatter().string(from: date)
+        let today = Self.dateFmt().string(from: date)
         let breakMinutesValue = max(1, breakSeconds / 60)
         let sql = "INSERT INTO sessions (date, work_start, work_minutes, break_minutes, daily_goal) VALUES ('\(today)', '\(now)', \(workMinutes), \(breakMinutesValue), \(dailyGoal))"
         exec(sql)
         return sqlite3_last_insert_rowid(db)
     }
 
-    func endWork(sessionId: Int64) {
-        let now = ISO8601DateFormatter().string(from: Date())
-        exec("UPDATE sessions SET work_end = '\(now)' WHERE id = \(sessionId)")
+    func endWork(sessionId: Int64, at date: Date = Date()) {
+        let now = ISO8601DateFormatter().string(from: date)
+        exec("UPDATE sessions SET work_end = '\(now)' WHERE id = \(sessionId) AND work_end IS NULL")
     }
 
     /// Close all sessions from previous days that were never properly ended
@@ -533,8 +533,8 @@ final class Database {
 
     // MARK: - Work Minutes
 
-    func todayWorkMinutes() -> Int {
-        workMinutesForDate(Self.todayString())
+    func todayWorkMinutes(including activeSeconds: Int = 0) -> Int {
+        workMinutesForDate(Self.todayString(), including: activeSeconds)
     }
 
     func countForDate(_ date: String) -> Int {
@@ -563,24 +563,24 @@ final class Database {
         return result
     }
 
-    func workMinutesForDate(_ date: String) -> Int {
+    // Cap each session individually, but round only once per day across pauses.
+    func workMinutesForDate(_ date: String, including activeSeconds: Int = 0) -> Int {
         var stmt: OpaquePointer?
         // Only count completed sessions (work_end IS NOT NULL)
         let sql = "SELECT work_start, work_end, work_minutes FROM sessions WHERE date = '\(date)' AND work_end IS NOT NULL"
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return 0 }
         defer { sqlite3_finalize(stmt) }
         let iso = ISO8601DateFormatter()
-        var total = 0
+        var seconds = activeSeconds
         while sqlite3_step(stmt) == SQLITE_ROW {
             let startStr = String(cString: sqlite3_column_text(stmt, 0))
             guard let start = iso.date(from: startStr) else { continue }
             let configuredMinutes = Int(sqlite3_column_int(stmt, 2))
             let endStr = String(cString: sqlite3_column_text(stmt, 1))
             let end = iso.date(from: endStr) ?? start
-            let elapsed = min(max(0, Int(end.timeIntervalSince(start) / 60)), configuredMinutes)
-            total += elapsed
+            seconds += min(max(0, Int(end.timeIntervalSince(start))), configuredMinutes * 60)
         }
-        return total
+        return seconds / 60
     }
 
     func recent7DaysWorkMinutes() -> [(String, Int)] {
@@ -609,8 +609,7 @@ final class Database {
                 let configuredMinutes = Int(sqlite3_column_int(stmt, 3))
                 let endStr = String(cString: sqlite3_column_text(stmt, 2))
                 let endDate = iso.date(from: endStr) ?? startDate
-                let elapsed = min(max(0, Int(endDate.timeIntervalSince(startDate) / 60)), configuredMinutes)
-                map[d, default: 0] += elapsed
+                map[d, default: 0] += min(max(0, Int(endDate.timeIntervalSince(startDate))), configuredMinutes * 60)
             }
         }
         sqlite3_finalize(stmt)
@@ -618,7 +617,7 @@ final class Database {
         var result: [(String, Int)] = []
         for i in stride(from: days - 1, through: 0, by: -1) {
             let d = fmt.string(from: Calendar.current.date(byAdding: .day, value: -i, to: today)!)
-            result.append((d, map[d] ?? 0))
+            result.append((d, (map[d] ?? 0) / 60))
         }
         return result
     }
@@ -677,25 +676,36 @@ final class Database {
 
     // MARK: - Timer State Persistence
 
-    func saveTimerState(phase: String, targetTime: Date?, pausedRemaining: Int?) {
+    // Transient metadata for the rest associated with an already settled work interval.
+    struct PendingBreak: Codable {
+        let sessionId: Int64?
+        let slotEnd: Date?
+        let duration: Int
+    }
+
+    func saveTimerState(phase: String, targetTime: Date?, pausedRemaining: Int?, pending: PendingBreak? = nil) {
         let iso = ISO8601DateFormatter()
         let targetStr = targetTime.map { iso.string(from: $0) } ?? ""
         let pausedStr = pausedRemaining.map { "\($0)" } ?? ""
+        let breakJSON = pending.flatMap { try? JSONEncoder().encode($0) }
+            .map { String(decoding: $0, as: UTF8.self) } ?? ""
         exec("""
             INSERT OR REPLACE INTO config (key, value) VALUES
                 ('timer_phase', '\(phase)'),
                 ('timer_target_time', '\(targetStr)'),
                 ('timer_paused_remaining', '\(pausedStr)'),
+                ('timer_break', '\(breakJSON)'),
                 ('timer_save_date', '\(Self.todayString())')
             """)
     }
 
-    func loadTimerState() -> (phase: String, targetTime: Date?, pausedRemaining: Int?) {
+    func loadTimerState() -> (phase: String, targetTime: Date?, pausedRemaining: Int?, pending: PendingBreak?) {
         var phase = ""
         var targetStr = ""
         var pausedStr = ""
+        var pending: PendingBreak?
         var stmt: OpaquePointer?
-        let sql = "SELECT key, value FROM config WHERE key IN ('timer_phase', 'timer_target_time', 'timer_paused_remaining')"
+        let sql = "SELECT key, value FROM config WHERE key IN ('timer_phase', 'timer_target_time', 'timer_paused_remaining', 'timer_break')"
         if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
             while sqlite3_step(stmt) == SQLITE_ROW {
                 let key = String(cString: sqlite3_column_text(stmt, 0))
@@ -704,6 +714,7 @@ final class Database {
                 case "timer_phase": phase = value
                 case "timer_target_time": targetStr = value
                 case "timer_paused_remaining": pausedStr = value
+                case "timer_break": pending = try? JSONDecoder().decode(PendingBreak.self, from: Data(value.utf8))
                 default: break
                 }
             }
@@ -713,7 +724,7 @@ final class Database {
         let iso = ISO8601DateFormatter()
         let targetTime = targetStr.isEmpty ? nil : iso.date(from: targetStr)
         let pausedRemaining = pausedStr.isEmpty ? nil : Int(pausedStr)
-        return (phase, targetTime, pausedRemaining)
+        return (phase, targetTime, pausedRemaining, pending)
     }
 
     func timerSaveDate() -> String {
@@ -729,7 +740,7 @@ final class Database {
     }
 
     func clearTimerState() {
-        exec("DELETE FROM config WHERE key IN ('timer_phase', 'timer_target_time', 'timer_paused_remaining', 'timer_save_date')")
+        exec("DELETE FROM config WHERE key IN ('timer_phase', 'timer_target_time', 'timer_paused_remaining', 'timer_save_date', 'timer_break')")
     }
 
     func saveFlag(_ key: String, value: Bool) {
@@ -757,7 +768,7 @@ final class Database {
 
     static let exportVersion = 1
     private static let transientKeys: Set<String> = [
-        "timer_phase", "timer_target_time", "timer_paused_remaining", "timer_save_date", "overtime_active"
+        "timer_phase", "timer_target_time", "timer_paused_remaining", "timer_save_date", "timer_break", "overtime_active"
     ]
 
     func exportAllData() -> [String: Any] {

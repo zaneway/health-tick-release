@@ -86,11 +86,18 @@ private struct SecondaryPillButton: View {
 
 // MARK: - Shared Break Card View (single source of truth for ALL break UIs)
 
+struct BreakPreview: Identifiable {
+    let id = UUID()
+    let reminder: String
+    let activity = breakActivities.randomElement()
+}
+
 struct BreakCardView: View {
     @Environment(AppState.self) var state
     var fullscreen: Bool = false
 
     private var timerProgress: Double {
+        if state.isPreview { return 65.0 / 120 }
         guard state.phase == .breaking else { return 0 }
         // Divide by the break actually in progress (may be a long break),
         // not the fixed normal-break setting (issue #28).
@@ -104,7 +111,7 @@ struct BreakCardView: View {
             summaryBody(summary)
         } else if fullscreen {
             VStack(spacing: 20) {
-                switch state.phase {
+                switch state.isPreview ? .breaking : state.phase {
                 case .alerting: alertingBody
                 case .waiting: waitingBody
                 case .breaking: breakBody
@@ -114,7 +121,7 @@ struct BreakCardView: View {
             .padding(40)
         } else {
             VStack(spacing: 0) {
-                switch state.phase {
+                switch state.isPreview ? .breaking : state.phase {
                 case .alerting: floatingAlertingBody
                 case .waiting: floatingWaitingBody
                 case .breaking: floatingBreakBody
@@ -267,7 +274,7 @@ struct BreakCardView: View {
             .foregroundStyle(.orange)
             .padding(.top, 28)
 
-        if let reminder = state.currentReminder {
+        if let reminder = state.breakPreview?.reminder ?? state.currentReminder {
             Text(reminder)
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(.primary.opacity(0.85))
@@ -310,10 +317,10 @@ struct BreakCardView: View {
                 .rotationEffect(.degrees(-90))
 
             VStack(spacing: 4) {
-                Text(state.formattedTime)
+                Text(state.isPreview ? "01:05" : state.formattedTime)
                     .font(.system(size: 32, weight: .light, design: .monospaced))
                     .foregroundStyle(.primary)
-                Text(state.phaseLabel)
+                Text(state.isPreview ? L.phaseBreaking : state.phaseLabel)
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
             }
@@ -321,7 +328,7 @@ struct BreakCardView: View {
         .frame(width: 130, height: 130)
         .padding(.top, 28)
 
-        if let reminder = state.currentReminder {
+        if let reminder = state.breakPreview?.reminder ?? state.currentReminder {
             Text(reminder)
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(.primary.opacity(0.75))
@@ -331,7 +338,7 @@ struct BreakCardView: View {
         }
 
         VStack(spacing: 8) {
-            if let activity = state.currentBreakActivity {
+            if let activity = state.breakPreview?.activity ?? state.currentBreakActivity {
                 Label {
                     Text(activity.text)
                         .font(.system(size: 12))
@@ -408,7 +415,7 @@ struct BreakCardView: View {
             .foregroundStyle(.orange)
             .padding(.top, 16)
 
-        if let reminder = state.currentReminder {
+        if let reminder = state.breakPreview?.reminder ?? state.currentReminder {
             Text(reminder)
                 .font(.title3.bold())
                 .foregroundStyle(.white.opacity(0.85))
@@ -445,10 +452,10 @@ struct BreakCardView: View {
                 .rotationEffect(.degrees(-90))
 
             VStack(spacing: 6) {
-                Text(state.formattedTime)
+                Text(state.isPreview ? "01:05" : state.formattedTime)
                     .font(.system(size: 64, weight: .light, design: .monospaced))
                     .foregroundStyle(.white)
-                Text(state.phaseLabel)
+                Text(state.isPreview ? L.phaseBreaking : state.phaseLabel)
                     .font(.system(size: 18))
                     .foregroundStyle(.white.opacity(0.5))
             }
@@ -456,14 +463,14 @@ struct BreakCardView: View {
         .frame(width: 240, height: 240)
         .padding(.top, 8)
 
-        if let reminder = state.currentReminder {
+        if let reminder = state.breakPreview?.reminder ?? state.currentReminder {
             Text(reminder)
                 .font(.title3.bold())
                 .foregroundStyle(.white.opacity(0.85))
                 .multilineTextAlignment(.center)
         }
 
-        if let activity = state.currentBreakActivity {
+        if let activity = state.breakPreview?.activity ?? state.currentBreakActivity {
             HStack(spacing: 8) {
                 Image(systemName: activity.icon)
                     .font(.system(size: 18))
@@ -725,6 +732,7 @@ final class BreakOverlayManager {
 
     func hide() {
         Probe.log("hide()")
+        appState?.breakPreview = nil
         timer?.invalidate()
         timer = nil
         for w in windows { w.orderOut(nil) }
@@ -1352,23 +1360,9 @@ final class BreakOverlayManager {
     }
 
     func preview(position: BreakPosition) {
-        Probe.log("preview(\(position.rawValue))")
-        hide()
-        remaining = 65
-
-        let savedActivity = appState?.currentBreakActivity
-        let savedReminder = appState?.currentReminder
-        let savedPhase = appState?.phase
-        let savedRemaining = appState?.remainingSeconds
-        let savedWarning = appState?.breakWarning
-
-        appState?.currentBreakActivity = breakActivities.randomElement()
-        appState?.currentReminder = appState?.config.reminders.randomElement() ?? L.defaultBreakReminder
-        appState?.isPreview = true
-        appState?.phase = .breaking
-        appState?.remainingSeconds = remaining
-        appState?.breakWarning = ""
-
+        guard let state = appState, state.canPreviewBreak else { return }
+        let preview = BreakPreview(reminder: state.config.reminders.randomElement() ?? L.defaultBreakReminder)
+        state.breakPreview = preview
         currentPosition = position
         if position == .menuWindow {
             pinMenuPanel()
@@ -1379,13 +1373,9 @@ final class BreakOverlayManager {
         }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            // A real reminder may already have taken over this window.
+            guard self?.appState?.breakPreview?.id == preview.id else { return }
             self?.hide()
-            self?.appState?.isPreview = false
-            self?.appState?.currentBreakActivity = savedActivity
-            self?.appState?.currentReminder = savedReminder
-            self?.appState?.phase = savedPhase ?? .working
-            self?.appState?.remainingSeconds = savedRemaining ?? 0
-            self?.appState?.breakWarning = savedWarning ?? ""
         }
     }
 
@@ -1559,14 +1549,15 @@ final class BreakOverlayManager {
     // MARK: - Monitoring
 
     private func startMonitoring() {
+        timer?.invalidate()
         monitorStartTime = Date()
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            Task { @MainActor [weak self] in self?.monitorTick() }
+            MainActor.assumeIsolated { self?.monitorTick() }
         }
     }
 
-    private func monitorTick() {
+    func monitorTick() {
+        guard timer?.isValid == true, appState?.phase == .breaking else { return }
         let idle = getUserIdleSeconds()
         let gracePeriod = monitorStartTime.map { Date().timeIntervalSince($0) < 4 } ?? false
         let skipGrace = appState?.lastSkipClickTime.map { Date().timeIntervalSince($0) < 3 } ?? false

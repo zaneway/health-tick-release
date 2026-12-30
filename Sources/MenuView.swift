@@ -30,7 +30,7 @@ struct MenuView: View {
     var body: some View {
 
         VStack(spacing: 12) {
-            if showSummaryInMenu {
+            if showSummaryInMenu || (state.isPreview && state.config.breakPosition == .menuWindow) {
                 BreakCardView()
             } else {
                 // Header indicators (own observation scope)

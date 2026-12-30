@@ -296,49 +296,55 @@ final class UpdateChecker: ObservableObject {
 
     // MARK: - Install
 
+    // Stage on the destination volume so the two renames never degrade into copies.
+    // Keep the backup if either rollback move fails.
+    nonisolated static let replaceAppScript = #"""
+        (
+            [[ "$DEST_APP" == /*.app && -d "$DEST_APP" && ! -L "$DEST_APP" ]] || exit 1
+            stage=$(mktemp -d "${DEST_APP%/*}/.HealthTick-update.XXXXXXXX") || exit 1
+            backup="$stage/previous.app"
+            ready="$stage/HealthTick.app"
+            installed=0
+            cleanup() {
+                if [[ "$installed" == 0 && -d "$backup" ]]; then
+                    if [[ -e "$DEST_APP" ]]; then
+                        mv "$DEST_APP" "$stage/failed.app" || return 1
+                    fi
+                    mv "$backup" "$DEST_APP" || return 1
+                fi
+                rm -rf "$stage"
+            }
+            trap cleanup EXIT
+            trap 'exit 1' HUP INT TERM
+            ditto "$SOURCE_APP" "$ready" || exit 1
+            [[ -f "$ready/Contents/MacOS/HealthTick" && -x "$ready/Contents/MacOS/HealthTick" ]] || exit 1
+            mv "$DEST_APP" "$backup" || exit 1
+            mv "$ready" "$DEST_APP" || exit 1
+            open "$DEST_APP" || exit 1
+            installed=1
+        )
+        """#
+
     func installAndRestart() {
         guard let fileURL = downloadedFileURL else { return }
-
-        let destApp = Bundle.main.bundlePath
-        let dmgPath = fileURL.path
-
         let script = """
-        #!/bin/bash
-        DMG_PATH="\(dmgPath)"
-        DEST_APP="\(destApp)"
-        APP_NAME="HealthTick"
-
+        DMG_PATH="$1"
+        DEST_APP="$2"
         MOUNT_POINT=$(hdiutil attach "$DMG_PATH" -nobrowse -noverify 2>/dev/null | grep -o '/Volumes/[^\t]*' | head -1)
-
         if [ -z "$MOUNT_POINT" ]; then
             open "$DMG_PATH"
             exit 1
         fi
-
-        SOURCE_APP="$MOUNT_POINT/$APP_NAME.app"
-
-        if [ ! -d "$SOURCE_APP" ]; then
-            hdiutil detach "$MOUNT_POINT" -quiet 2>/dev/null
-            open "$DMG_PATH"
-            exit 1
-        fi
-
+        trap 'hdiutil detach "$MOUNT_POINT" -quiet 2>/dev/null' EXIT
+        SOURCE_APP="$MOUNT_POINT/HealthTick.app"
         sleep 2
-
-        rm -rf "$DEST_APP"
-        cp -R "$SOURCE_APP" "$DEST_APP"
-        hdiutil detach "$MOUNT_POINT" -quiet 2>/dev/null
-        open "$DEST_APP"
-        rm -f "$0"
+        \(Self.replaceAppScript) || { open "$DMG_PATH"; exit 1; }
         """
 
         do {
-            let scriptPath = NSTemporaryDirectory() + "healthtick_update.sh"
-            try script.write(toFile: scriptPath, atomically: true, encoding: .utf8)
-
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/bin/bash")
-            process.arguments = [scriptPath]
+            process.arguments = ["-c", script, "healthtick-update", fileURL.path, Bundle.main.bundlePath]
             try process.run()
 
             NSApp.terminate(nil)
